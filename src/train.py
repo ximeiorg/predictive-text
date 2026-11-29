@@ -115,6 +115,12 @@ def main():
         help="Output directory",
     )
     parser.add_argument(
+        "--data-dir",
+        type=str,
+        default="data",
+        help="Directory holding vocab.json/train.bin/val.bin (default: data)",
+    )
+    parser.add_argument(
         "--use-prepared-data",
         action="store_true",
         help="Use already prepared data (train.bin/val.bin)",
@@ -146,6 +152,12 @@ def main():
         type=int,
         default=1,
         help="Gradient accumulation batches (default: 1)",
+    )
+    parser.add_argument(
+        "--max-steps",
+        type=int,
+        default=0,
+        help="Stop after N optimizer steps (0 = no limit; for smoke tests)",
     )
     parser.add_argument(
         "--char-vocab",
@@ -256,7 +268,7 @@ def main():
 
     output_dir = Path(args.output_dir) / args.model_size
     output_dir.mkdir(parents=True, exist_ok=True)
-    data_dir = Path("data")
+    data_dir = Path(args.data_dir)
     data_dir.mkdir(parents=True, exist_ok=True)
 
     # 显示完整的训练配置
@@ -359,7 +371,8 @@ def main():
 
     # Create Trainer
     trainer = L.Trainer(
-        max_epochs=training_config.num_epochs,
+        max_epochs=training_config.num_epochs if args.max_steps <= 0 else -1,
+        max_steps=args.max_steps if args.max_steps > 0 else -1,
         accelerator="auto" if args.device == "auto" else args.device,
         devices=1,
         precision=precision,
@@ -390,9 +403,8 @@ def main():
     )
 
     # Save final model (inside versioned directory)
-    save_dir = logger.log_dir
-    final_path = save_dir / "final_model.pt"
-    lightning_module.save_checkpoint(save_dir, prefix="final")
+    save_dir = Path(logger.log_dir)
+    final_path = lightning_module.save_checkpoint(save_dir, prefix="final")
     print(f"Final model saved to: {final_path}")
 
     # Copy best model

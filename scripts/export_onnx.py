@@ -41,7 +41,8 @@ def load_model(checkpoint_path):
 
     from src.config import ModelConfig
     from src.model.transformer import DecoderTransformer
-    mc = ModelConfig.from_dict(config)
+    # Lightning 保存的 config 可能已是 ModelConfig 对象，也可能仍是 dict
+    mc = config if isinstance(config, ModelConfig) else ModelConfig.from_dict(config)
     model = DecoderTransformer(mc)
     model.load_state_dict(state_dict, strict=False)
     model.eval()
@@ -161,6 +162,10 @@ def main():
     parser.add_argument("--checkpoint", type=str, default=None)
     parser.add_argument("--model-size", default="small", choices=list(MODEL_SIZES.keys()))
     parser.add_argument("--output-dir", type=str, default=None)
+    parser.add_argument(
+        "--vocab-path", type=str, default=None,
+        help="词表路径（默认 data/vocab.json），需与训练时使用的词表一致",
+    )
     parser.add_argument("--seq-len", type=int, default=None, help="序列长度 (默认从模型配置读取)")
     parser.add_argument("--quant", default="int8", choices=["int8", "uint8", "none"])
     parser.add_argument("--verify", action="store_true", default=True)
@@ -190,6 +195,14 @@ def main():
 
     # 载入模型获取 config
     model, config = load_model(checkpoint)
+
+    vocab_path = args.vocab_path or "data/vocab.json"
+    tokenizer = load_vocab(vocab_path)
+    if len(tokenizer.vocab) != config.vocab_size:
+        raise SystemExit(
+            f"词表与模型不匹配: {vocab_path} 有 {len(tokenizer.vocab)} 个 token，"
+            f"模型 vocab_size={config.vocab_size}。请用 --vocab-path 指向训练时的词表。"
+        )
     seq_len = args.seq_len or config.max_seq_len or 64
     float_onnx = str(output_dir / "model.onnx")
     float_size = export_onnx_float32(model, config, float_onnx, seq_len)

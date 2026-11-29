@@ -63,7 +63,7 @@ def apply_rotary(q: torch.Tensor, k: torch.Tensor, cos: torch.Tensor, sin: torch
 
 
 class MultiHeadSelfAttention(nn.Module):
-    def __init__(self, config: ModelConfig):
+    def __init__(self, config: ModelConfig, rotary: "RotaryEmbedding | None" = None):
         super().__init__()
         self.num_heads = config.num_heads
         self.hidden_dim = config.hidden_dim
@@ -78,10 +78,16 @@ class MultiHeadSelfAttention(nn.Module):
         self.v_proj = nn.Linear(config.hidden_dim, config.hidden_dim, bias=False)
         self.o_proj = nn.Linear(config.hidden_dim, config.hidden_dim, bias=False)
 
-        self.rotary = RotaryEmbedding(self.head_dim, config.max_seq_len)
+        # 所有层共享同一份 cos/sin cache（同一对象，buffer 为 persistent=False，
+        # 不进 state_dict；命名去重由 named_buffers 处理）
+        self.rotary = (
+            rotary
+            if rotary is not None
+            else RotaryEmbedding(self.head_dim, config.max_seq_len)
+        )
         self.dropout = nn.Dropout(config.dropout)
 
-    def forward(self, x, mask=None):
+    def forward(self, x, mask=None, offset: int = 0):
         batch_size, seq_len, _ = x.shape
 
         q = (
@@ -100,7 +106,11 @@ class MultiHeadSelfAttention(nn.Module):
             .transpose(1, 2)
         )
 
-        cos, sin = self.rotary(q, seq_len)
+        # offset 支持增量解码：只喂新 token 时可指定其起始位置
+        cos, sin = self.rotary(q, seq_len, offset=offset)
+        # cache 为 fp32，混合精度下 q/k 为 fp16；对齐 dtype 避免 elementwise 提升到 fp32
+        cos = cos.to(q.dtype)
+        sin = sin.to(q.dtype)
         q, k = apply_rotary(q, k, cos, sin)
 
         scores = torch.matmul(q, k.transpose(-2, -1)) / math.sqrt(self.head_dim)
@@ -136,16 +146,16 @@ class FeedForward(nn.Module):
 
 
 class TransformerBlock(nn.Module):
-    def __init__(self, config: ModelConfig):
+    def __init__(self, config: ModelConfig, rotary: "RotaryEmbedding | None" = None):
         super().__init__()
-        self.attention = MultiHeadSelfAttention(config)
+        self.attention = MultiHeadSelfAttention(config, rotary=rotary)
         self.ffn = FeedForward(config)
         self.ln1 = nn.LayerNorm(config.hidden_dim)
         self.ln2 = nn.LayerNorm(config.hidden_dim)
         self.dropout = nn.Dropout(config.dropout)
 
-    def forward(self, x, mask=None):
-        attn_output = self.attention(self.ln1(x), mask)
+    def forward(self, x, mask=None, offset: int = 0):
+        attn_output = self.attention(self.ln1(x), mask, offset=offset)
         x = x + self.dropout(attn_output)
 
         ffn_output = self.ffn(self.ln2(x))
@@ -164,8 +174,14 @@ class DecoderTransformer(nn.Module):
         if not config.use_rope:
             self.position_embedding = nn.Embedding(config.max_seq_len, config.hidden_dim)
 
+        # 单份 RoPE cache，供所有层共享（避免每层各建一份 cos/sin）
+        head_dim = config.hidden_dim // config.num_heads
+        self.rotary = (
+            RotaryEmbedding(head_dim, config.max_seq_len) if config.use_rope else None
+        )
+
         self.blocks = nn.ModuleList(
-            [TransformerBlock(config) for _ in range(config.num_layers)]
+            [TransformerBlock(config, rotary=self.rotary) for _ in range(config.num_layers)]
         )
 
         self.ln_final = nn.LayerNorm(config.hidden_dim)
@@ -187,12 +203,17 @@ class DecoderTransformer(nn.Module):
             torch.nn.init.zeros_(module.bias)
             torch.nn.init.ones_(module.weight)
 
-    def forward(self, input_ids, labels=None, loss_weight=None):
+    def forward(self, input_ids, labels=None, loss_weight=None, offset: int = 0):
         batch_size, seq_len = input_ids.shape
 
         x = self.token_embedding(input_ids)
         if not self.config.use_rope:
-            positions = torch.arange(seq_len, device=input_ids.device).unsqueeze(0).expand(batch_size, -1)
+            positions = (
+                torch.arange(seq_len, device=input_ids.device)
+                .add(offset)
+                .unsqueeze(0)
+                .expand(batch_size, -1)
+            )
             x = x + self.position_embedding(positions)
         x = self.dropout(x)
 
@@ -203,7 +224,7 @@ class DecoderTransformer(nn.Module):
         )
 
         for block in self.blocks:
-            x = block(x, causal_mask)
+            x = block(x, causal_mask, offset=offset)
 
         x = self.ln_final(x)
         logits = self.lm_head(x)

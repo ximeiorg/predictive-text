@@ -35,6 +35,31 @@ uv run src/train.py --model-size small --use-prepared-data
 uv run scripts/export_onnx.py --model-size small
 ```
 
+## 数据集
+
+当前训练语料为中文小说（`data_novel/`），旧的混合问答/点评语料保留在 `data/` 未删除。
+
+| 目录 | 说明 |
+|------|------|
+| `data_novel/` | 880 本小说抽样清洗，400 MB 文本 → 98.8M 训练 tokens / 5.2M 验证 tokens，词表 8000 |
+| `data/` | 旧语料（问答 + 酒店点评），句子不连贯，已弃用 |
+| `rawdata/` | 原始 JSONL/CSV 素材 |
+
+重建小说语料（自动识别 GBK/UTF-16、过滤广告与章节标题，再走标准剪枝管线）：
+
+```bash
+uv run scripts/prepare_novel_data.py \
+  --novel-dir "/run/media/kkch/JN/小说合集（5.37GB）" \
+  --output-dir data_novel --max-mb 400 \
+  --initial-vocab-size 12000 --target-vocab-size 8000
+```
+
+用新语料训练（`--data-dir` 指定词表与 bin 所在目录）：
+
+```bash
+uv run src/train.py --model-size small --data-dir data_novel --use-prepared-data
+```
+
 ## 对齐模型
 对齐脚本
 ```shell

@@ -78,7 +78,8 @@ mobile/*.onnx
 .cache/
 temp/
 tmp/
-data
+# 只忽略仓库根目录的 data/，不要用裸 "data"（会误伤 src/data/）
+/data
 # Corpus and data sources (optional - comment out if you want to track)
 # *.txt
 # data/
@@ -121,3 +122,5 @@ dmypy.json
 *.rar
 *.7z
 onnx/
+.workbuddy
+mslite/converter_lite
