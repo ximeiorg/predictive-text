@@ -237,8 +237,16 @@ class DecoderTransformer(nn.Module):
                 label_smoothing=self.config.label_smoothing,
             )
 
-            # 尾部加权：提高最后几个 token 的 loss 权重，聚焦联想区
-            if self.config.tail_loss_weight > 1.0:
+            # 位置加权：输入法只在「光标处」取候选，所以越靠近序列末尾越重要。
+            # tail_loss_weight 是旧版的平坦尾部加权；last_pos_weight 是平方斜坡，
+            # 末位权重最高、前段最低，并且整体归一化到均值 1（保持 lr 尺度不变）。
+            if self.config.last_pos_weight > 1.0:
+                pos = torch.linspace(0.0, 1.0, seq_len, device=input_ids.device)
+                ramp = 1.0 + (self.config.last_pos_weight - 1.0) * pos.square()
+                ramp = ramp / ramp.mean()
+                ramp = ramp.view(1, seq_len).expand(batch_size, -1)
+                loss_weight = ramp if loss_weight is None else loss_weight * ramp
+            elif self.config.tail_loss_weight > 1.0:
                 tail_weight = torch.ones(batch_size, seq_len, device=input_ids.device, dtype=torch.float)
                 tail_start = max(0, seq_len - self.config.tail_loss_len)
                 tail_weight[:, tail_start:] = self.config.tail_loss_weight
@@ -247,7 +255,14 @@ class DecoderTransformer(nn.Module):
                 else:
                     loss_weight = tail_weight
 
-            flat_weight = loss_weight.view(-1) if loss_weight is not None else None
+            if loss_weight is not None:
+                # expand / 广播后的权重可能不连续，用 reshape 而非 view
+                loss_weight = loss_weight.reshape(-1)
+                if self.config.last_pos_weight > 1.0:
+                    # 归一化：斜坡加权后仍保持与未加权时相同的 loss 量级，
+                    # 避免隐式放大 lr（旧配置的 tail/punct 权重行为保持原样）
+                    loss_weight = loss_weight / loss_weight.mean().clamp(min=1e-6)
+            flat_weight = loss_weight
             loss = loss_fn(
                 logits.view(-1, self.config.vocab_size),
                 labels.view(-1),

@@ -16,6 +16,8 @@ pip-log.txt
 pip-delete-this-directory.txt
 .Python
 output
+output_*/
+_data_ext/
 zhihuRec
 # Virtual environments
 .venv

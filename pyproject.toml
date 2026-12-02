@@ -18,6 +18,7 @@ dependencies = [
     "onnxscript>=0.7.0",
     "onnxruntime>=1.25.1",
     "opencc-python-reimplemented>=0.1.7",
+    "jieba>=0.42.1",
 ]
 
 [tool.uv.sources]

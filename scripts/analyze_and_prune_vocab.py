@@ -396,6 +396,10 @@ def main():
         help="跳过 BPE 训练，直接使用已有的 tokenizer.json"
     )
     parser.add_argument(
+        "--reuse-vocab", default=None,
+        help="复用已有 vocab.json，跳过 BPE/剪枝，只做 tokenize（用于更换语料但保持词表一致）"
+    )
+    parser.add_argument(
         "--dry-run", action="store_true",
         help="只分析+打印统计信息，不执行 tokenize"
     )
@@ -413,40 +417,52 @@ def main():
     train_path = output_dir / "train.bin"
     val_path = output_dir / "val.bin"
 
-    # Step 1: Train or load BPE tokenizer
-    if args.skip_bpe and bpe_tokenizer_path.exists():
-        print(f"加载已有 BPE tokenizer: {bpe_tokenizer_path}")
-        bpe_tokenizer = Tokenizer.from_file(str(bpe_tokenizer_path))
+    # Step 1-4: 构建词表（--reuse-vocab 时直接复用，跳过 BPE 与剪枝）
+    if args.reuse_vocab:
+        print(f"复用已有词表: {args.reuse_vocab}")
+        with open(args.reuse_vocab, "r", encoding="utf-8") as f:
+            new_vocab = json.load(f)
+        if Path(args.reuse_vocab).resolve() != pruned_tokenizer_path.resolve():
+            build_pruned_vocab(new_vocab, str(pruned_tokenizer_path))
+        bpe_vocab_size = len(new_vocab)
+        label_chars = load_chars_from_label(args.label)
+        print(f"词表大小: {len(new_vocab)}（不再重新训练）")
     else:
-        bpe_tokenizer = train_bpe_tokenizer(
-            args.corpus,
-            str(bpe_tokenizer_path),
-            args.initial_vocab_size,
-            max_lines=args.max_bpe_lines,
-            char_vocab_path=args.label,
+        # Step 1: Train or load BPE tokenizer
+        if args.skip_bpe and bpe_tokenizer_path.exists():
+            print(f"加载已有 BPE tokenizer: {bpe_tokenizer_path}")
+            bpe_tokenizer = Tokenizer.from_file(str(bpe_tokenizer_path))
+        else:
+            bpe_tokenizer = train_bpe_tokenizer(
+                args.corpus,
+                str(bpe_tokenizer_path),
+                args.initial_vocab_size,
+                max_lines=args.max_bpe_lines,
+                char_vocab_path=args.label,
+            )
+
+        # Step 2: Analyze frequency
+        label_chars = load_chars_from_label(args.label)
+        print(f"\nLabel.txt 字符数: {len(label_chars)}")
+
+        freq = analyze_frequency(bpe_tokenizer, args.corpus, args.sample_ratio)
+
+        # Display frequency report
+        print(f"\n  频率 Top-20 token (已解码):")
+        for i, (tid, cnt) in enumerate(freq.most_common(20)):
+            decoded = bpe_tokenizer.decode([tid]).strip()
+            display = decoded if len(decoded) <= 20 else decoded[:17] + "..."
+            flag = " [SPECIAL]" if decoded in ["[PAD]", "[BOS]", "[EOS]", "[UNK]"] else ""
+            print(f"    {i+1:2d}. ID={tid:5d} freq={cnt:>10,}  '{display}'{flag}")
+
+        # Step 3: Classify and prune
+        new_vocab = classify_and_prune(
+            bpe_tokenizer, freq, label_chars, args.target_vocab_size
         )
 
-    # Step 2: Analyze frequency
-    label_chars = load_chars_from_label(args.label)
-    print(f"\nLabel.txt 字符数: {len(label_chars)}")
-
-    freq = analyze_frequency(bpe_tokenizer, args.corpus, args.sample_ratio)
-
-    # Display frequency report
-    print(f"\n  频率 Top-20 token (已解码):")
-    for i, (tid, cnt) in enumerate(freq.most_common(20)):
-        decoded = bpe_tokenizer.decode([tid]).strip()
-        display = decoded if len(decoded) <= 20 else decoded[:17] + "..."
-        flag = " [SPECIAL]" if decoded in ["[PAD]", "[BOS]", "[EOS]", "[UNK]"] else ""
-        print(f"    {i+1:2d}. ID={tid:5d} freq={cnt:>10,}  '{display}'{flag}")
-
-    # Step 3: Classify and prune
-    new_vocab = classify_and_prune(
-        bpe_tokenizer, freq, label_chars, args.target_vocab_size
-    )
-
-    # Step 4: Save pruned vocabulary as simple JSON
-    build_pruned_vocab(new_vocab, str(pruned_tokenizer_path))
+        # Step 4: Save pruned vocabulary as simple JSON
+        build_pruned_vocab(new_vocab, str(pruned_tokenizer_path))
+        bpe_vocab_size = bpe_tokenizer.get_vocab_size()
 
     if args.dry_run:
         print(f"\n{'='*60}")
@@ -502,7 +518,7 @@ def main():
     # Save metadata
     meta = {
         "vocab_size": len(new_vocab),
-        "initial_bpe_vocab_size": bpe_tokenizer.get_vocab_size(),
+        "initial_bpe_vocab_size": bpe_vocab_size,
         "label_chars": len(label_chars),
         "train_tokens": train_count,
         "val_tokens": val_count,

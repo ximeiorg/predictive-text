@@ -21,11 +21,14 @@ uv run src/evaluate.py \
 ### 对比多个模型
 
 ```bash
-# 对比 tiny, small, medium, base 模型
-uv run scripts/compare_models.py
-
-# 指定要对比的模型
-uv run scripts/compare_models.py --model-sizes tiny small base
+# 三档同一 holdout 各跑一遍，结果可直接横比
+for s in small base large; do
+  echo "=== $s ==="
+  uv run python scripts/evaluate_suggest.py \
+    --checkpoint output_$s/$s/logs/version_0/checkpoints/final.pt \
+    --vocab-path data_novel_word14/vocab.json \
+    --holdout data_novel_word14/holdout.txt --max-samples 6000
+done
 ```
 
 ---
@@ -186,8 +189,9 @@ uv run src/train.py --model-size small --use-prepared-data
 # 2. 评估模型
 uv run src/evaluate.py --model-size small
 
-# 3. 对比不同模型
-uv run scripts/compare_models.py
+# 3. 对比不同模型（整词口径，见上文「对比多个模型」）
+uv run python scripts/evaluate_suggest.py --checkpoint output_small/small/logs/version_0/checkpoints/final.pt \
+    --vocab-path data_novel_word14/vocab.json --holdout data_novel_word14/holdout.txt
 
 # 4. 查看评估报告
 cat output/small/evaluation_report.json

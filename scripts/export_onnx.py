@@ -30,7 +30,10 @@ def load_vocab(path):
 def load_model(checkpoint_path):
     checkpoint = torch.load(checkpoint_path, map_location="cpu", weights_only=False)
     if "model_state_dict" in checkpoint:
-        state_dict = checkpoint["model_state_dict"]
+        # train.py 保存的 final.pt / best_model.pt 的键带 "model." 前缀
+        # （LightningModule 的 self.model），必须剥掉；否则 strict=False 会
+        # 静默加载失败，导出一个随机初始化的模型。
+        state_dict = {k.removeprefix("model."): v for k, v in checkpoint["model_state_dict"].items()}
         config = checkpoint.get("config", {})
     elif "state_dict" in checkpoint:
         state_dict = {k.removeprefix("model."): v for k, v in checkpoint["state_dict"].items()}
@@ -44,7 +47,7 @@ def load_model(checkpoint_path):
     # Lightning 保存的 config 可能已是 ModelConfig 对象，也可能仍是 dict
     mc = config if isinstance(config, ModelConfig) else ModelConfig.from_dict(config)
     model = DecoderTransformer(mc)
-    model.load_state_dict(state_dict, strict=False)
+    model.load_state_dict(state_dict, strict=True)
     model.eval()
     return model, mc
 
@@ -104,9 +107,10 @@ def verify(onnx_path, tokenizer):
     skip_ids = {tokenizer.vocab.get(k, -1) for k in ["[PAD]", "[BOS]", "[EOS]", "[UNK]"]}
     
     for text in ["你好", "今天天气", "我觉得", "我们一起去"]:
-        ids = tokenizer.encode(text).ids
-        if len(ids) > 1:
-            ids = ids[:-1]
+        # 真实场景是"用户已输入的内容 -> 联想下一个词"。训练数据是连续 token
+        # 流，不含 BOS/EOS，把 [BOS] 塞进去会让模型看到从未训练的 embedding，
+        # 输出无意义的生僻字。也不要砍掉末尾 token。
+        ids = tokenizer.encode(text, add_special_tokens=False).ids
         inp = np.array([ids], dtype=np.int64)
         logits = session.run(None, {input_name: inp})[0]
         

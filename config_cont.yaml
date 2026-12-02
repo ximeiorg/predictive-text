@@ -1,0 +1,144 @@
+# ⚠️ 已废弃：这是 2026-12 续训实验（低 LR 热启动）的临时配置，实验已止损，不再使用。
+# 当前档位只有 small / base / large，统一写在 config.yaml；本文件仅作历史留档。
+# 若仍要用它：--config config_cont.yaml 仍可加载，但继承源已从 base 改为 defaults，行为会与当时不同。
+
+# Predictive Text Model Configuration
+# 配置继承规则：base -> model_size -> command_line_args
+
+# 基础配置（所有模型共享）
+base:
+  model:
+    vocab_size: 8000
+    hidden_dim: 512
+    num_heads: 8
+    num_layers: 6
+    ffn_dim: 2048
+    max_seq_len: 128
+    dropout: 0.1
+    label_smoothing: 0.0
+    pad_token_id: 0
+    bos_token_id: 1
+    eos_token_id: 2
+    unk_token_id: 3
+    use_rope: true
+
+  training:
+    batch_size: 256
+    learning_rate: 0.001
+    num_epochs: 15
+    warmup_steps: 500
+    max_grad_norm: 1.0
+    weight_decay: 0.01
+    min_lr: 0.00001
+    eval_steps: 500
+
+  data:
+    vocab_path: "data/vocab.json"
+    train_data_path: "data/train.bin"
+    val_data_path: "data/val.bin"
+    val_ratio: 0.05
+    # 逗号等纯标点占语料 8%+，等权训练会让 '，' 长期霸占候选首位 → 降到 0.1
+    punct_loss_weight: 0.1
+
+# Small 模型 - 推荐手机配置 (10.2M 参数)
+small:
+  model:
+    vocab_size: 8000
+    hidden_dim: 384
+    num_heads: 4
+    num_layers: 4
+    ffn_dim: 1536
+    max_seq_len: 64
+    # 10M 模型在 100M+ tokens 上属于欠拟合，正则不能太强
+    dropout: 0.05
+    label_smoothing: 0.0
+    # focal loss 会压低高频词（的/了/是/，）的梯度，输入法候选反而变差 → 关闭
+    focal_loss_gamma: 0.0
+    # 只对「光标附近」的预测加权，贴合联想场景
+    tail_loss_weight: 2.0
+    tail_loss_len: 16
+
+  training:
+    batch_size: 1024
+    learning_rate: 0.001
+    num_epochs: 15
+    warmup_steps: 1000
+    max_grad_norm: 1.0
+    weight_decay: 0.01
+    min_lr: 0.0000001
+    eval_steps: 1000
+
+# Medium 模型 - 手机可用的容量升级版 (19.8M 参数, int8 约 20MB)
+# 结构 = small 的加深加宽，序列长度仍为 64，推理成本约为 small 的 1.6 倍
+medium:
+  model:
+    vocab_size: 8000
+    hidden_dim: 512
+    num_heads: 8
+    num_layers: 5
+    ffn_dim: 2048
+    max_seq_len: 64
+    dropout: 0.05
+    label_smoothing: 0.0
+    focal_loss_gamma: 0.0
+    tail_loss_weight: 2.0
+    tail_loss_len: 16
+
+  training:
+    batch_size: 768
+    learning_rate: 0.0006
+    num_epochs: 8
+    warmup_steps: 1500
+    max_grad_norm: 1.0
+    weight_decay: 0.01
+    min_lr: 0.000001
+    eval_steps: 1000
+
+# Word 模型 - 整词词表 + 末位对齐损失（输入法联想专用）
+# 与 medium 同容量，差别只在「每个 token 是完整词」以及 loss 聚焦光标处
+word:
+  model:
+    vocab_size: 8000
+    hidden_dim: 512
+    num_heads: 8
+    num_layers: 5
+    ffn_dim: 2048
+    max_seq_len: 64
+    dropout: 0.05
+    label_smoothing: 0.0
+    focal_loss_gamma: 0.0
+    tail_loss_weight: 1.0
+    tail_loss_len: 16
+    last_pos_weight: 6.0
+
+  training:
+    batch_size: 768
+    learning_rate: 0.00015
+    num_epochs: 6
+    warmup_steps: 1000
+    max_grad_norm: 1.0
+    weight_decay: 0.01
+    min_lr: 0.000001
+    eval_steps: 1000
+
+# Large 模型 - 追求精度 (62.9M 参数)
+large:
+  model:
+    vocab_size: 8000
+    hidden_dim: 768
+    num_heads: 12
+    num_layers: 8
+    ffn_dim: 3072
+    max_seq_len: 128
+    dropout: 0.1
+    label_smoothing: 0.05
+
+  training:
+    batch_size: 192
+    learning_rate: 0.0002
+    num_epochs: 15
+    warmup_steps: 150
+    max_grad_norm: 1.0
+    weight_decay: 0.01
+    min_lr: 0.000001
+    eval_steps: 500

@@ -1,3 +1,7 @@
+> **注意**：本文档写于项目早期，部分脚本路径与参数名已随重构调整。
+> 模型档位以 `config.yaml` 为准（只有 `small` / `base` / `large` 三档），
+> 详细说明见 [模型尺寸配置](model_sizes.md)。
+
 # 训练配置指南
 
 ## 1. 数据准备
@@ -28,12 +32,13 @@ uv run python scripts/analyze_and_prune_vocab.py --target-vocab-size 4000
 ```bash
 uv run src/train.py \
     --data-path data/cleaned/all_cleaned.txt \
-    --model-size tiny
+    --model-size small
 ```
 
-或使用 `prepare_from_cleaned.py`：
+或直接从小说合集构建语料（当前主线）：
 ```bash
-uv run python scripts/prepare_from_cleaned.py --char-vocab label.txt
+uv run python scripts/prepare_novel_data.py \
+    --novel-dir "/path/to/小说合集" --output-dir data_novel_big --max-mb 1200
 ```
 
 ## 2. 模型配置 (src/config.py - ModelConfig)
@@ -85,7 +90,7 @@ uv run src/train.py --model-size small --use-prepared-data \
 # 从头训练（新数据）
 uv run src/train.py \
     --data-path data/cache/corpus.txt \
-    --model-size tiny \
+    --model-size small \
     --char-vocab label.txt
 ```
 

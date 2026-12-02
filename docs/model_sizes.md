@@ -1,403 +1,157 @@
-# 模型尺寸配置指南
+# 模型尺寸配置
 
-本文档说明如何使用不同尺寸的模型配置进行训练和部署。
-
----
-
-## 快速开始
-
-### 1. 查看可用配置
+三档容量：`small` / `base` / `large`，定义在项目根目录 `config.yaml`。
+三档共用同一份 **14k 整词词表**与语料，只换容量，因此效果可直接横向对比。
 
 ```bash
-# 列出所有可用模型尺寸
-python -c "from src.config import list_model_sizes; list_model_sizes()"
+# 查看当前档位与参数量
+uv run python -c "from src.config import list_model_sizes; list_model_sizes()"
 
-# 或使用训练脚本
+# 直接用训练脚本列出
 uv run src/train.py --list-sizes
 ```
 
-### 2. 训练不同尺寸的模型
+---
 
-```bash
-# 训练 tiny 模型 (2M 参数，8 MB)
-uv run src/train.py --model-size tiny --use-prepared-data
+## 三档对比
 
-# 训练 small 模型 (6M 参数，24 MB) - 推荐手机
-uv run src/train.py --model-size small --use-prepared-data
+| 档位 | 结构 dim / 头 / 层 / FFN | 参数 | fp32 |
+|---|---|---:|---:|
+| **small** | 384 / 4 / 4 / 1536 | **12.5M** | 47.5 MB |
+| **base**（默认） | 512 / 8 / 5 / 2048 | **22.9M** | 87.4 MB |
+| **large** | 768 / 12 / 8 / 3072 | **67.4M** | 257 MB |
 
-# 训练 medium 模型 (12M 参数，48 MB)
-uv run src/train.py --model-size medium --use-prepared-data
+序列长度统一 `seq=64`（词级 64 个 token ≈ 96 字上文），RoPE 位置编码，embedding 与输出层权重共享。
 
-# 训练 base 模型 (20M 参数，80 MB) - 默认
-uv run src/train.py --model-size base --use-prepared-data
+### 部署体积（实测）
 
-# 训练 large 模型 (40M 参数，160 MB)
-uv run src/train.py --model-size large --use-prepared-data
-```
+| 档位 | PyTorch | ONNX fp32 | ONNX int8 | MNN fp16 | MNN int8 | MNN int4 |
+|---|---:|---:|---:|---:|---:|---:|
+| small | 47.5 MB | 47.9 MB | 27.6 MB | 34.2 MB | 32.7 MB | **26.8 MB** |
+| base | 87.4 MB | 87.8 MB | 42.7 MB | 57.6 MB | 49.6 MB | **38.7 MB** |
+| large | 257 MB | — | — | — | — | — |
 
-### 3. 使用训练好的模型
-
-```bash
-# 交互式推理
-uv run src/inference.py --model-size small --interactive
-
-# 单次预测
-uv run src/inference.py --model-size small --text "今天天气"
-
-# 指定 checkpoint
-uv run src/inference.py --checkpoint output/small/best_model.pt --interactive
-```
-
-### 4. 导出为 ONNX 格式
-
-```bash
-# 导出 small 模型
-uv run src/export_mobile.py --model-size small
-
-# 导出 tiny 模型
-uv run src/export_mobile.py --model-size tiny
-
-# 导出 base 模型
-uv run src/export_mobile.py --model-size base
-```
+MNN fp32 反而比 ONNX 大（base 档 115 MB），因为 MNN 不合并共享权重，tied embedding 会存两份。
+量化偏差（同一输入下末位 logits 与 fp32 的最大差）：fp16 约 0.006、int8 约 0.11–0.12、int4 约 1.8–2.5，
+Top-5 与 fp32 基本一致（int4 偶有候选换序）。
 
 ---
 
-## 模型尺寸对比
+## 效果（同一 holdout，6000 个词边界样本）
 
-| 名称 | 参数量 | 模型大小 | 推理速度* | 内存占用 | 推荐场景 |
-|-----|-------|---------|----------|---------|---------|
-| **tiny** | ~2M | 8 MB | ~8 ms | ~20 MB | 低端手机、智能手表 |
-| **small** | ~6M | 24 MB | ~12 ms | ~40 MB | 普通手机 (推荐) |
-| **medium** | ~12M | 48 MB | ~18 ms | ~70 MB | 高端手机 |
-| **base** | ~20M | 80 MB | ~25 ms | ~100 MB | PC/服务器 (默认) |
-| **large** | ~40M | 160 MB | ~40 ms | ~180 MB | 追求精度 |
+| 指标 | small 12.5M | base 22.9M |
+|---|---:|---:|
+| Top-1 | 20.73% | 22.50% |
+| Top-3 | 31.33% | 33.87% |
+| Top-5 | 36.78% | 39.32% |
+| 部分命中 | 40.47% | 43.25% |
+| MRR | 0.2661 | 0.2876 |
+| 下一字命中 | 41.95% | 44.77% |
+| 词表覆盖率 | 92.18% | 92.18% |
+| val/loss | 4.7936 | 4.6364 |
 
-*推理速度为典型 Android 手机的测试数据
-
----
-
-## 配置详情
-
-### Tiny 模型
-
-```python
-ModelConfig(
-    hidden_dim=128,    # 隐藏维度
-    num_heads=4,       # 注意力头数
-    num_layers=2,      # Transformer层数
-    ffn_dim=256,       # FFN维度
-    max_seq_len=64,    # 最大序列长度
-)
-```
-
-**特点:**
-- 参数量: ~2M
-- 体积: 8 MB (float32)
-- 极致体积优化
-- 适合低端设备和实时推理
-
-**推荐场景:**
-- 低端手机 (2GB内存以下)
-- 智能手表
-- 嵌入式设备
-- 实时性要求高
+`large` 尚未训练，无数据。按容量外推，预计 Top-5 在 42–45% 区间，但需实测确认。
 
 ---
 
-### Small 模型 (推荐手机)
+## 训练
 
-```python
-ModelConfig(
-    hidden_dim=256,
-    num_heads=4,
-    num_layers=4,
-    ffn_dim=512,
-    max_seq_len=64,
-)
-```
+三档共用一套启动参数，只换 `--model-size`：
 
-**特点:**
-- 参数量: ~6M
-- 体积: 24 MB (float32)
-- 体积和精度平衡
-- 推荐大多数手机
-
-**推荐场景:**
-- 普通手机 (2-4GB内存)
-- 输入法联想
-- 日常应用
-
-**训练推荐:**
 ```bash
+# small（约 3 小时 / 1 epoch，显存 ~6.4GB）
 uv run src/train.py --model-size small \
-    --use-prepared-data \
-    --batch-size 384 \
-    --lr 4e-4 \
-    --epochs 12
+    --data-dir data_novel_word14 --use-prepared-data --stride 64 \
+    --batch-size 384 --accumulate-grad-batches 2 \
+    --max-steps 38000 --num-workers 6 --limit-val-batches 200 \
+    --output-dir output_small
+
+# base（约 3.5 小时 / 1 epoch，显存 ~7.9GB）
+uv run src/train.py --model-size base \
+    --data-dir data_novel_word14 --use-prepared-data --stride 64 \
+    --batch-size 384 --accumulate-grad-batches 2 \
+    --max-steps 38000 --num-workers 6 --limit-val-batches 200 \
+    --output-dir output_base
+
+# large（micro-batch 只能 256，配累积 3 凑等效 768）
+uv run src/train.py --model-size large \
+    --data-dir data_novel_word14 --use-prepared-data --stride 64 \
+    --batch-size 256 --accumulate-grad-batches 3 \
+    --max-steps 38000 --num-workers 6 --limit-val-batches 200 \
+    --output-dir output_large
 ```
+
+**为什么要控制 batch**：14k 词表下 logits 张量是 `batch × 64 × 14000 × 4B`，
+batch 768 会到 2.75 GB，16GB 卡直接 OOM。所以 micro-batch 压在 384（large 压到 256），
+用梯度累积凑等效批大小。
+
+**38300 步 ≈ 1 epoch**（29.19M 训练样本 / 768 等效批）。
 
 ---
 
-### Medium 模型
-
-```python
-ModelConfig(
-    hidden_dim=384,
-    num_heads=6,
-    num_layers=6,
-    ffn_dim=1024,
-    max_seq_len=64,
-)
-```
-
-**特点:**
-- 参数量: ~12M
-- 体积: 48 MB (float32)
-- 精度和速度平衡
-- 高端手机适用
-
-**推荐场景:**
-- 高端手机 (4GB+内存)
-- 追求更好的效果
-- 复杂联想场景
-
----
-
-### Base 模型 (默认)
-
-```python
-ModelConfig(
-    hidden_dim=512,
-    num_heads=8,
-    num_layers=6,
-    ffn_dim=2048,
-    max_seq_len=128,
-)
-```
-
-**特点:**
-- 参数量: ~20M
-- 体积: 80 MB (float32)
-- 默认配置
-- PC/服务器部署
-
-**推荐场景:**
-- PC/服务器
-- 追求精度
-- 云端API
-
----
-
-### Large 模型
-
-```python
-ModelConfig(
-    hidden_dim=768,
-    num_heads=12,
-    num_layers=8,
-    ffn_dim=3072,
-    max_seq_len=128,
-)
-```
-
-**特点:**
-- 参数量: ~40M
-- 体积: 160 MB (float32)
-- 追求精度
-- 大容量模型
-
-**推荐场景:**
-- 追求极致精度
-- 复杂任务
-- 学术研究
-
----
-
-## 训练配置
-
-### 自动训练配置
-
-训练脚本会根据模型尺寸自动调整训练参数:
-
-| 模型尺寸 | Batch Size | Learning Rate | Epochs |
-|---------|-----------|--------------|--------|
-| tiny | 512 | 5e-4 | 15 |
-| small | 384 | 4e-4 | 12 |
-| medium | 320 | 3e-4 | 10 |
-| base | 256 | 3e-4 | 10 |
-| large | 192 | 2e-4 | 15 |
-
-### 手动指定训练参数
+## 导出
 
 ```bash
-uv run src/train.py --model-size small \
-    --use-prepared-data \
-    --batch-size 256 \
-    --lr 3e-4 \
-    --epochs 15
+# ONNX（fp32 + int8 动态量化）
+uv run python scripts/export_onnx.py \
+    --checkpoint output_base/base/logs/version_0/checkpoints/final.pt \
+    --output-dir build/base/onnx --vocab-path data_novel_word14/vocab.json --quant int8
+
+# ONNX → MNN（fp16 / int8 / int4 权重量化）
+MNNConvert -f ONNX --modelFile build/base/onnx/model.onnx \
+    -MNNModel build/base/mnn/model_fp16.mnn --fp16 --bizCode xime
+MNNConvert -f ONNX --modelFile build/base/onnx/model.onnx \
+    -MNNModel build/base/mnn/model_int8.mnn --weightQuantBits 8 --weightQuantAsymmetric --bizCode xime
+MNNConvert -f ONNX --modelFile build/base/onnx/model.onnx \
+    -MNNModel build/base/mnn/model_int4.mnn --weightQuantBits 4 --weightQuantAsymmetric --bizCode xime
+
+# 校验 MNN 与 ONNX 输出一致
+uv run --with mnn --with onnxruntime python scripts/verify_mnn.py \
+    --onnx build/base/onnx/model.onnx \
+    --mnn build/base/mnn/model_int8.mnn --vocab data_novel_word14/vocab.json
 ```
 
 ---
 
-## 部署优化
+## 怎么选
 
-### 量化后的体积对比
+| 场景 | 选择 |
+|---|---|
+| 手机端、追求体积 | **small**（int4 26.8 MB / fp16 34.2 MB） |
+| 手机高端、要效果 | **base**（int4 38.7 MB） |
+| PC / 服务器 / 效果上限参考 | **large**（257 MB，不上手机） |
 
-以 small 模型为例:
-
-| 量化方式 | 体积 | 相对原始 |
-|---------|------|---------|
-| float32 | 24 MB | 基准 |
-| FP16 | 12 MB | -50% |
-| int8 | 8 MB | -66% |
-
-### 推荐部署方案
-
-**手机端 (推荐 small 模型):**
-```bash
-# 训练
-uv run src/train.py --model-size small --use-prepared-data
-
-# 导出 ONNX
-uv run src/export_mobile.py --model-size small
-
-# 部署文件: mobile/small/model.onnx (24 MB)
-```
-
-**低端手机 (推荐 tiny 模型):**
-```bash
-# 训练
-uv run src/train.py --model-size tiny --use-prepared-data
-
-# 导出 ONNX
-uv run src/export_mobile.py --model-size tiny
-
-# 部署文件: mobile/tiny/model.onnx (8 MB)
-```
-
-**PC/服务器 (base 模型):**
-```bash
-# 训练
-uv run src/train.py --model-size base --use-prepared-data
-
-# 导出 ONNX
-uv run src/export_mobile.py --model-size base
-
-# 部署文件: mobile/base/model.onnx (80 MB)
-```
+小模型相对大模型的损失集中在长尾词（词表排名 6000 以后）和 2 字词上，
+Top-1 差距（1.8 个点）比 Top-5 差距（2.5 个点）小，实际体验差别不如数字明显。
 
 ---
 
-## 文件组织
+## 已发布模型
 
-训练和导出后的文件结构:
-
-```
-output/
-├── tiny/
-│   ├── best_model.pt
-│   ├── checkpoint_epoch_*.pt
-│   └── logs/
-├── small/
-│   ├── best_model.pt
-│   └── ...
-├── medium/
-├── base/
-└── large/
-
-mobile/
-├── tiny/
-│   ├── model.onnx
-│   └── vocab.json
-├── small/
-├── medium/
-├── base/
-└── large/
-```
-
----
-
-## 性能对比
-
-### 推理速度 (Android)
-
-| 模型 | float32 | int8 |
-|-----|---------|------|
-| tiny | 8 ms | 5 ms |
-| small | 12 ms | 7 ms |
-| medium | 18 ms | 10 ms |
-| base | 25 ms | 14 ms |
-| large | 40 ms | 22 ms |
-
-### 内存占用
-
-| 模型 | float32 | int8 |
-|-----|---------|------|
-| tiny | 20 MB | 12 MB |
-| small | 40 MB | 25 MB |
-| medium | 70 MB | 45 MB |
-| base | 100 MB | 65 MB |
-| large | 180 MB | 110 MB |
+| 档位 | ModelScope | 说明 |
+|---|---|---|
+| small | [predictive-text-small-v2](https://modelscope.cn/models/bikeand/predictive-text-small-v2) | 12.5M，三种格式 |
+| base | [predictive-text-base-v2](https://modelscope.cn/models/bikeand/predictive-text-base-v2) | 22.9M，三种格式 |
+| large | — | 未训练 |
 
 ---
 
 ## 常见问题
 
-### Q1: 如何选择模型尺寸?
+**Q: 改了 `config.yaml` 里某一档会影响其他档吗？**
+不会。结构参数（`vocab_size` / `hidden_dim` / `num_heads` / `num_layers` / `ffn_dim` / `max_seq_len`）
+在每档里都显式写全。`defaults` 只放与容量无关的通用项（特殊 token、loss 策略、数据路径、训练超参默认值）。
 
-**A:**
-- 低端手机: tiny
-- 普通手机: small (推荐)
-- 高端手机: medium
-- PC/服务器: base
-- 追求精度: large
+**Q: 传了不存在的档位名会怎样？**
+直接报错并列出可用档位，不会静默回落到默认配置：
 
-### Q2: 小模型精度会下降吗?
-
-**A:** 会有一定下降，但对于词语联想任务:
-- tiny 模型精度约为基础的 85-90%
-- small 模型精度约为基础的 92-95%
-- medium 模型精度约为基础的 96-98%
-
-### Q3: 可以自定义模型配置吗?
-
-**A:** 可以，修改 `src/config.py` 中的 `ModelConfig` 类:
-
-```python
-# 添加自定义配置
-@classmethod
-def custom(cls) -> "ModelConfig":
-    return cls(
-        hidden_dim=320,
-        num_heads=5,
-        num_layers=5,
-        ffn_dim=640,
-    )
+```
+ValueError: 未定义的模型档位 'word40'，可用档位: small, base, large
 ```
 
-### Q4: 如何迁移学习?
+**Q: 早期的 medium / word / word67 等配置去哪了？**
+已在整理中删除。它们训出的模型仍可正常加载（checkpoint 内自带完整结构），
+复现具体配置请查 `git log -p config.yaml`。
 
-**A:** 从大模型初始化小模型:
-
-```bash
-# 1. 训练大模型
-uv run src/train.py --model-size base --use-prepared-data
-
-# 2. 使用预训练权重初始化小模型 (需要手动实现)
-# 目前不支持自动迁移学习
-```
-
----
-
-## 总结
-
-| 场景 | 推荐模型 | 训练命令 | 导出命令 |
-|-----|---------|---------|---------|
-| 低端手机 | tiny | `--model-size tiny` | `--model-size tiny` |
-| 普通手机 | small | `--model-size small` | `--model-size small` |
-| 高端手机 | medium | `--model-size medium` | `--model-size medium` |
-| PC/服务器 | base | `--model-size base` | `--model-size base` |
-| 追求精度 | large | `--model-size large` | `--model-size large` |
-
-**推荐**: 大多数场景使用 **small** 模型
+**Q: 想加第四档怎么办？**
+在 `config.yaml` 里加一个 key，把六个结构参数写全，`list_model_sizes()` 会自动列出来。

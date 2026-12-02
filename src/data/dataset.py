@@ -11,41 +11,81 @@ from torch.utils.data import Dataset as TorchDataset
 class WikipediaDataset(TorchDataset):
     """Dataset for word-level text data for next-word prediction."""
 
+    # 纯标点 token（如 '，' '。' '：“' ）用于下调 loss 权重。
+    # 语料里逗号占 8%+，若等权训练，模型会频繁把 '，' 当成首选候选。
+    PUNCT_CHARS = set("，。、？！：；…—“”‘’（）《》〈〉·「」『』【】,.?!:;\"'()[]<>-~～")
+
     def __init__(
-        self, data_path: str, vocab_path: str, max_seq_len: int = 32, stride: int = 16
+        self,
+        data_path: str,
+        vocab_path: str,
+        max_seq_len: int = 32,
+        stride: int = 16,
+        punct_loss_weight: float = 1.0,
     ):
         self.data_path = Path(data_path)
         self.vocab_path = Path(vocab_path)
         self.max_seq_len = max_seq_len
         self.stride = stride
+        self.punct_loss_weight = punct_loss_weight
 
         with open(self.vocab_path, "r", encoding="utf-8") as f:
             self.word2id = json.load(f)
         self.id2word = {v: k for k, v in self.word2id.items()}
 
+        # 纯标点 token 的 id（多字 token 如 '。”' 也算）
+        self.punct_ids = [
+            i
+            for tok, i in self.word2id.items()
+            if tok and all(c in self.PUNCT_CHARS for c in tok)
+        ]
+
         self.tokens = self._load_tokens()
 
     def _load_tokens(self) -> np.ndarray:
-        """Load pre-tokenized data."""
+        """Load pre-tokenized data; 大语料用 mmap，避免多 worker 各复制一份。"""
         if self.data_path.suffix == ".bin":
+            if self.data_path.stat().st_size >= 512 * 1024**2:
+                return np.memmap(str(self.data_path), dtype=np.uint16, mode="r")
             return np.fromfile(str(self.data_path), dtype=np.uint16)
         else:
             raise ValueError(f"Unsupported data format: {self.data_path}")
 
     def __len__(self) -> int:
-        num_sequences = (len(self.tokens) - self.max_seq_len) // self.stride + 1
+        # 构造 (input_ids, labels) 各 max_seq_len 个需要 max_seq_len + 1 个 token。
+        # 末尾不足一整个窗口的样本必须排除：val_loader 没有 drop_last，
+        # 会取到只有 63 个元素的样本，collate 时形状不一致直接崩。
+        need = self.max_seq_len + 1
+        num_sequences = (len(self.tokens) - need) // self.stride + 1
         return max(0, num_sequences)
 
     def __getitem__(self, idx: int) -> Dict[str, torch.Tensor]:
         start = idx * self.stride
         end = start + self.max_seq_len + 1
 
-        chunk = self.tokens[start:end]
+        # memmap 切片是视图，直接交给 torch.tensor 会得到不可 resize 的 storage，
+        # DataLoader 的 default_collate 会报 "Trying to resize storage that is not
+        # resizable"。复制成普通 owner ndarray 后再建张量（每样本仅约 130 字节）。
+        chunk = np.array(self.tokens[start:end], dtype=np.uint16, copy=True)
+        need = self.max_seq_len + 1
+        if len(chunk) < need:  # 防御：即使 __len__ 有边界疏漏也保证形状恒定
+            chunk = np.pad(
+                chunk, (0, need - len(chunk)),
+                constant_values=self.word2id.get("[PAD]", 0),
+            )
 
         input_ids = torch.tensor(chunk[:-1], dtype=torch.long)
         labels = torch.tensor(chunk[1:], dtype=torch.long)
 
-        return {"input_ids": input_ids, "labels": labels}
+        item = {"input_ids": input_ids, "labels": labels}
+
+        if self.punct_loss_weight != 1.0 and self.punct_ids:
+            weight = torch.ones(labels.shape, dtype=torch.float32)
+            is_punct = torch.isin(labels, torch.tensor(self.punct_ids, dtype=torch.long))
+            weight[is_punct] = self.punct_loss_weight
+            item["loss_weight"] = weight
+
+        return item
 
     def decode(self, ids):
         """Decode token ids to words."""
@@ -54,6 +94,17 @@ class WikipediaDataset(TorchDataset):
     def encode(self, words):
         """Encode words to token ids."""
         return [self.word2id.get(w, self.word2id.get("[UNK]", 3)) for w in words]
+
+
+def collate_batch(batch):
+    """显式 stack，绕开 default_collate 在 worker 内的 shared-storage 优化路径。
+
+    Lightning + 多 worker + 大 memmap 语料的真实训练中，default_collate 会走
+    elem.storage()._new_shared(...) 再 resize_，偶发 "Trying to resize storage
+    that is not resizable"（单独复现 DataLoader 不复现）。torch.stack 每次分配
+    全新张量，行为确定；单个 batch 约 400KB，额外开销可忽略。
+    """
+    return {key: torch.stack([item[key] for item in batch]) for key in batch[0]}
 
 
 class DataLoader:

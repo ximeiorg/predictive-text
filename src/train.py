@@ -20,7 +20,7 @@ from src.config import (
     DataConfig,
 )
 from src.model.lightning_module import DecoderTransformerLightningModule
-from src.data.dataset import WikipediaDataset, DataLoader, load_vocab
+from src.data.dataset import WikipediaDataset, DataLoader, load_vocab, collate_batch
 
 
 def main():
@@ -172,6 +172,12 @@ def main():
         help="Number of dataloader workers (Windows 推荐 0, Linux 可设 4-8)",
     )
     parser.add_argument(
+        "--stride",
+        type=int,
+        default=None,
+        help="滑动窗口步长 (默认 = max_seq_len//4，即 4 倍重叠；设为 max_seq_len 则每个 token 每轮只出现一次)",
+    )
+    parser.add_argument(
         "--precision",
         type=str,
         default="16",
@@ -183,6 +189,15 @@ def main():
         type=str,
         default=None,
         help="Resume from checkpoint path (e.g. output/base/checkpoints/last.ckpt)",
+    )
+    parser.add_argument(
+        "--init-from",
+        type=str,
+        default=None,
+        help="Warm-start model weights from a final.pt / best_model.pt WITHOUT restoring "
+             "optimizer or LR scheduler state. Used for continued training with a fresh, "
+             "lower LR budget (a plain --resume would restore the old base_lrs and cause "
+             "an uncontrolled LR restart).",
     )
     parser.add_argument(
         "--prepare-vocab",
@@ -203,6 +218,8 @@ def main():
     )
 
     args = parser.parse_args()
+    if args.resume and args.init_from:
+        parser.error("--resume and --init-from are mutually exclusive")
 
     # 先运行词表准备脚本
     if args.prepare_vocab:
@@ -307,11 +324,22 @@ def main():
         sys.exit(1)
 
     print("\nLoading datasets...")
+    stride = args.stride or max(1, model_config.max_seq_len // 4)
+    print(f"Window stride: {stride} (max_seq_len={model_config.max_seq_len})")
+    print(f"Punct loss weight: {data_config.punct_loss_weight}")
     train_dataset = WikipediaDataset(
-        str(train_data_path), str(vocab_path), max_seq_len=model_config.max_seq_len
+        str(train_data_path),
+        str(vocab_path),
+        max_seq_len=model_config.max_seq_len,
+        stride=stride,
+        punct_loss_weight=data_config.punct_loss_weight,
     )
     val_dataset = WikipediaDataset(
-        str(val_data_path), str(vocab_path), max_seq_len=model_config.max_seq_len
+        str(val_data_path),
+        str(vocab_path),
+        max_seq_len=model_config.max_seq_len,
+        stride=stride,
+        punct_loss_weight=data_config.punct_loss_weight,
     )
 
     print(f"Train samples: {len(train_dataset):,}, Val samples: {len(val_dataset):,}")
@@ -325,6 +353,16 @@ def main():
     num_params = lightning_module.count_parameters()
     print(f"Model parameters: {num_params:,} ({num_params / 1e6:.2f}M)")
 
+    if args.init_from:
+        # 二阶段续训：只继承权重，optimizer / Adam 动量 / LR scheduler 全部从头开始。
+        # final.pt 的 state_dict 键带 "model." 前缀（LightningModule.self.model）。
+        print(f"Warm-starting weights from: {args.init_from}")
+        state = torch.load(args.init_from, map_location="cpu", weights_only=False)
+        sd = state.get("model_state_dict") or state.get("state_dict") or state
+        sd = {k.removeprefix("model."): v for k, v in sd.items()}
+        lightning_module.model.load_state_dict(sd, strict=True)
+        print(f"  loaded {len(sd)} tensors; optimizer / scheduler start fresh")
+
     # Create DataLoaders
     # 数据已 shuffle 过，train 顺序读取 memmap 保持磁盘局部性，避免随机 I/O 导致
     # 内存暴涨 + 卡顿 (shuffle=True 会对 4000 万样本全量 randperm 破坏局部性)
@@ -335,6 +373,7 @@ def main():
         num_workers=args.num_workers,
         drop_last=True,
         pin_memory=True,
+        collate_fn=collate_batch,
     )
     val_loader = torch.utils.data.DataLoader(
         val_dataset,
@@ -342,6 +381,7 @@ def main():
         shuffle=False,
         num_workers=args.num_workers,
         pin_memory=True,
+        collate_fn=collate_batch,
     )
 
     # Setup logger (Lightning auto-versions as version_0, version_1, ...)

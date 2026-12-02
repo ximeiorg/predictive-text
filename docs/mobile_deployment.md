@@ -41,13 +41,11 @@ uv run src/export_mobile.py --model-size small
 ### 3. 校准量化 (效果更好)
 
 ```bash
-# 使用校准数据的静态量化
-uv run scripts/quantize_with_calibration.py \
-    --checkpoint output/best_model.pt \
-    --train-data data/train.bin \
-    --vocab data/vocab.json \
-    --method onnx_static \
-    --calibration-samples 200
+# ONNX 动态量化（当前做法，无需校准数据）
+uv run python scripts/export_onnx.py \
+    --checkpoint output/base/base/logs/version_0/checkpoints/final.pt \
+    --output-dir build/base/onnx \
+    --vocab-path data_novel_word14/vocab.json --quant int8
 ```
 
 ---

@@ -25,6 +25,9 @@ class ModelConfig:
     use_rope: bool = False
     tail_loss_weight: float = 1.0  # >1.0 增强最后几个 token 的 loss 权重
     tail_loss_len: int = 8          # 尾部分区长度
+    # 联想场景只在序列末尾取候选：按位置做平方斜坡加权，最后一位权重最高。
+    # 与 tail_loss_weight 互斥（last_pos_weight > 1 时优先使用），默认 1.0 = 关闭。
+    last_pos_weight: float = 1.0
 
     @classmethod
     def from_dict(cls, data: Dict[str, Any]) -> "ModelConfig":
@@ -96,6 +99,8 @@ class DataConfig:
     train_data_path: str = "data/train.bin"
     val_data_path: str = "data/val.bin"
     val_ratio: float = 0.05
+    # 纯标点 token（，。：“ 等）的 loss 权重；<1.0 时下调，避免模型首选候选总是标点
+    punct_loss_weight: float = 1.0
 
     @classmethod
     def from_dict(cls, data: Dict[str, Any]) -> "DataConfig":
@@ -131,52 +136,40 @@ class ConfigManager:
         with open(self.config_path, "r", encoding="utf-8") as f:
             return yaml.safe_load(f)
 
+    # 通用项容器的名字，不是可训练的档位
+    DEFAULTS_KEY = "defaults"
+
+    def _merged_section(self, model_size: str, section: str) -> Dict[str, Any]:
+        """按 defaults -> model_size 合并某个 section。
+
+        档位名必须显式存在于配置里：拼错或用了已删除的旧档位（word40 等）时直接报错，
+        不再像过去那样静默回落到默认配置、训完才发现结构不对。
+        """
+        if model_size == self.DEFAULTS_KEY:
+            raise ValueError(
+                f"'{model_size}' 只是通用项容器，不是可训练的档位；"
+                f"请指定: {', '.join(self.list_available_sizes())}"
+            )
+        if model_size not in self._raw_config:
+            raise ValueError(
+                f"未定义的模型档位 '{model_size}'，可用档位: "
+                f"{', '.join(self.list_available_sizes())}"
+            )
+        merged = dict(self._raw_config.get(self.DEFAULTS_KEY, {}).get(section, {}))
+        merged.update(self._raw_config[model_size].get(section, {}))
+        return merged
+
     def get_model_config(self, model_size: str = "base") -> ModelConfig:
-        """
-        获取指定模型尺寸的配置
-
-        继承规则: base -> model_size
-        """
-        # 从 base 开始
-        config_data = {}
-        if "base" in self._raw_config:
-            config_data.update(self._raw_config["base"].get("model", {}))
-
-        # 覆盖指定尺寸的配置
-        if model_size in self._raw_config and model_size != "base":
-            config_data.update(self._raw_config[model_size].get("model", {}))
-
-        return ModelConfig.from_dict(config_data)
+        """获取指定模型尺寸的模型配置（继承规则: defaults -> model_size）"""
+        return ModelConfig.from_dict(self._merged_section(model_size, "model"))
 
     def get_training_config(self, model_size: str = "base") -> TrainingConfig:
-        """
-        获取指定模型尺寸的训练配置
-
-        继承规则: base -> model_size
-        """
-        config_data = {}
-        if "base" in self._raw_config:
-            config_data.update(self._raw_config["base"].get("training", {}))
-
-        if model_size in self._raw_config and model_size != "base":
-            config_data.update(self._raw_config[model_size].get("training", {}))
-
-        return TrainingConfig.from_dict(config_data)
+        """获取指定模型尺寸的训练配置（继承规则: defaults -> model_size）"""
+        return TrainingConfig.from_dict(self._merged_section(model_size, "training"))
 
     def get_data_config(self, model_size: str = "base") -> DataConfig:
-        """
-        获取指定模型尺寸的数据配置
-
-        继承规则: base -> model_size
-        """
-        config_data = {}
-        if "base" in self._raw_config:
-            config_data.update(self._raw_config["base"].get("data", {}))
-
-        if model_size in self._raw_config and model_size != "base":
-            config_data.update(self._raw_config[model_size].get("data", {}))
-
-        return DataConfig.from_dict(config_data)
+        """获取指定模型尺寸的数据配置（继承规则: defaults -> model_size）"""
+        return DataConfig.from_dict(self._merged_section(model_size, "data"))
 
     def get_all_configs(self, model_size: str = "base") -> tuple:
         """获取所有配置"""
@@ -187,8 +180,8 @@ class ConfigManager:
         )
 
     def list_available_sizes(self) -> list:
-        """列出所有可用的模型尺寸"""
-        return [k for k in self._raw_config.keys() if k != "base"]
+        """列出所有可用的模型尺寸（不含通用项容器）"""
+        return [k for k in self._raw_config.keys() if k != self.DEFAULTS_KEY]
 
     def get_size_info(self, model_size: str) -> Dict[str, str]:
         """获取模型尺寸信息"""
@@ -197,9 +190,9 @@ class ConfigManager:
         size_mb = model_config.get_size_mb()
 
         descriptions = {
-            "small": "推荐手机配置",
-            "base": "PC/服务器",
-            "large": "追求精度",
+            "small": "手机首选",
+            "base": "手机高端 / PC",
+            "large": "精度上限（不上手机）",
         }
 
         return {

@@ -1,80 +1,92 @@
-# Predictive Text Model Configuration
-# 配置继承规则：base -> model_size -> command_line_args
+# 模型配置：只有三档容量 —— small / base / large
+#
+# 规则：
+#   - 结构参数（vocab_size / hidden_dim / num_heads / num_layers / ffn_dim / max_seq_len）
+#     在各档里显式写全，改一档不会影响别的档。
+#   - defaults 只放与容量无关的通用项（特殊 token、loss 策略、训练超参默认值、数据路径）。
+#   - 所有档位共用同一份 14k 整词词表与语料，只换容量，这样三档之间可直接对比。
+#
+# 历史档位（medium / word / word40 / word67 / word_small）已于本次清理删除，
+# 它们训练出的模型仍可加载（checkpoint 内自带完整结构），复现请查 git 历史。
 
-# 基础配置（所有模型共享）
-base:
+defaults:
   model:
-    vocab_size: 8000
-    hidden_dim: 512
-    num_heads: 8
-    num_layers: 6
-    ffn_dim: 2048
-    max_seq_len: 128
-    dropout: 0.1
-    label_smoothing: 0.0
     pad_token_id: 0
     bos_token_id: 1
     eos_token_id: 2
     unk_token_id: 3
     use_rope: true
+    dropout: 0.05
+    label_smoothing: 0.0
+    # focal loss 会压低高频词（的/了/是）的梯度，输入法候选反而变差 → 关闭
+    focal_loss_gamma: 0.0
+    # 联想只在序列末位取候选：末位权重 x6，其余位置按平方斜坡递减
+    last_pos_weight: 6.0
+    tail_loss_weight: 1.0
+    tail_loss_len: 16
 
   training:
-    batch_size: 256
-    learning_rate: 0.001
-    num_epochs: 15
-    warmup_steps: 500
+    num_epochs: 1
     max_grad_norm: 1.0
     weight_decay: 0.01
-    min_lr: 0.00001
-    eval_steps: 500
+    min_lr: 0.000001
+    eval_steps: 3000
 
   data:
-    vocab_path: "data/vocab.json"
-    train_data_path: "data/train.bin"
-    val_data_path: "data/val.bin"
+    vocab_path: data_novel_word14/vocab.json
+    train_data_path: data_novel_word14/train.bin
+    val_data_path: data_novel_word14/val.bin
     val_ratio: 0.05
+    # 逗号等纯标点占语料 8%+，等权训练会让 '，' 长期霸占候选首位 → 降到 0.1
+    punct_loss_weight: 0.1
 
-# Small 模型 - 推荐手机配置 (10.2M 参数)
+# 12.5M 参数 —— 手机首选（fp32 47.5MB / MNN fp16 34.2MB / int4 26.8MB）
+# 384 / 4 头 / 4 层 / FFN 1536，seq 64
 small:
   model:
-    vocab_size: 8000
+    vocab_size: 14000
     hidden_dim: 384
     num_heads: 4
     num_layers: 4
     ffn_dim: 1536
     max_seq_len: 64
-    dropout: 0.1
-    label_smoothing: 0.0
-    focal_loss_gamma: 2.0
 
   training:
-    batch_size: 1024
-    learning_rate: 0.001
-    num_epochs: 20
-    warmup_steps: 1000
-    max_grad_norm: 1.0
-    weight_decay: 0.01
-    min_lr: 0.0000001
-    eval_steps: 1000
+    batch_size: 384
+    # 容量小，能承受更激进的学习率
+    learning_rate: 0.0008
+    warmup_steps: 1200
+    eval_steps: 2000
 
-# Large 模型 - 追求精度 (62.9M 参数)
+# 22.9M 参数 —— 手机高端 / PC（fp32 87.4MB / MNN int4 38.7MB）
+# 512 / 8 头 / 5 层 / FFN 2048，seq 64
+base:
+  model:
+    vocab_size: 14000
+    hidden_dim: 512
+    num_heads: 8
+    num_layers: 5
+    ffn_dim: 2048
+    max_seq_len: 64
+
+  training:
+    batch_size: 384
+    learning_rate: 0.00045
+    warmup_steps: 1500
+
+# 67.4M 参数 —— 精度上限参考，不上手机（fp32 257MB）
+# 768 / 12 头 / 8 层 / FFN 3072，seq 64；1.87B tokens / 67M ≈ 28 tokens/参数
 large:
   model:
-    vocab_size: 8000
+    vocab_size: 14000
     hidden_dim: 768
     num_heads: 12
     num_layers: 8
     ffn_dim: 3072
-    max_seq_len: 128
-    dropout: 0.1
-    label_smoothing: 0.05
+    max_seq_len: 64
 
   training:
-    batch_size: 192
-    learning_rate: 0.0002
-    num_epochs: 15
-    warmup_steps: 150
-    max_grad_norm: 1.0
-    weight_decay: 0.01
-    min_lr: 0.000001
-    eval_steps: 500
+    # 14k 词表下 logits 吃显存，micro-batch 只能 256，配 --accumulate-grad-batches 3
+    batch_size: 256
+    learning_rate: 0.00035
+    warmup_steps: 1500

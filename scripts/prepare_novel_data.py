@@ -4,15 +4,24 @@
 特性:
   - 自动识别 GBK/GB18030/UTF-8/UTF-16 编码（网文 TXT 多为 GBK）
   - 过滤广告、书名作者页、章节标题等噪声行
-  - 按文件均匀抽样，避免只取到字母序靠前的几本书
+  - 默认按文件均匀抽样（--max-mb 控制总量）；--sample-all 时读完整本
+  - --exclude-lines 可把评测文本完全排除，避免全量语料造成数据泄漏
   - 输出 <output-dir>/cache/corpus.txt，再交给
     scripts/analyze_and_prune_vocab.py（BPE -> label.txt 剪枝 -> tokenize）
+    或 scripts/build_word_data.py（整词词表）
 
 用法:
+  # 抽样 400MB（小数据快速实验）
   uv run scripts/prepare_novel_data.py \
       --novel-dir "/run/media/kkch/JN/小说合集（5.37GB）" \
       --output-dir data_novel --max-mb 400 \
       --initial-vocab-size 12000 --target-vocab-size 8000
+
+  # 全量语料（配合整词管线）
+  uv run scripts/prepare_novel_data.py \
+      --novel-dir "/run/media/kkch/JN/小说合集（5.37GB）" \
+      --output-dir data_novel_full --sample-all --corpus-only \
+      --exclude-lines data_novel_word/neutral_holdout.txt
 """
 
 import argparse
@@ -118,13 +127,20 @@ def split_long(line: str, max_len: int = 400) -> list[str]:
     return [p for p in pieces if len(p) >= 8]
 
 
-def read_window(path: Path, budget: int, rng: random.Random) -> tuple[str, str]:
-    """读取文件中的一段（尽量从中间开始），返回解码后的文本。"""
+def line_hash(text: str) -> int:
+    """行级去重/隔离用的 64bit 指纹。"""
+    return int.from_bytes(
+        hashlib.blake2b(text.encode("utf-8"), digest_size=8).digest(), "big"
+    )
+
+
+def read_window(path: Path, budget: int | None, rng: random.Random) -> tuple[str, str]:
+    """读取文本内容；budget 为 None 时读整本（全量模式）。"""
     size = path.stat().st_size
     enc = detect_encoding(path)
 
     with open(path, "rb") as f:
-        if size <= budget:
+        if budget is None or size <= budget:
             raw = f.read()
         else:
             start = rng.randint(int(size * 0.03), max(int(size * 0.03) + 1, size - budget))
@@ -147,6 +163,7 @@ def build_corpus(
     max_bytes: int,
     seed: int = 42,
     sample_all: bool = False,
+    exclude_lines: Path | None = None,
 ) -> dict:
     files = sorted(novel_dir.glob("*.txt")) + sorted(novel_dir.glob("*.TXT"))
     if not files:
@@ -155,17 +172,32 @@ def build_corpus(
     rng = random.Random(seed)
     rng.shuffle(files)  # 均匀覆盖不同作者，而不是字母序前几本
 
-    per_file = max(max_bytes // len(files), 64 * 1024) if not sample_all else None
-    budget = per_file or max_bytes
-    print(
-        f"共 {len(files)} 个文件，目标语料 {max_bytes / 1024**2:.0f} MB，"
-        f"每文件约 {budget / 1024:.0f} KB"
-    )
+    if sample_all:
+        budget = None
+        max_bytes = 100 * 1024**3  # 全量模式不按体积提前截断
+        print(f"共 {len(files)} 个文件，全量读取（不抽样窗口）")
+    else:
+        budget = max(max_bytes // len(files), 64 * 1024)
+        print(
+            f"共 {len(files)} 个文件，目标语料 {max_bytes / 1024**2:.0f} MB，"
+            f"每文件约 {budget / 1024:.0f} KB"
+        )
 
     seen: set[int] = set()
+    excluded = 0
+    if exclude_lines is not None:
+        with exclude_lines.open("r", encoding="utf-8") as f:
+            for line in f:
+                line = line.strip()
+                if line:
+                    seen.add(line_hash(line))
+        excluded = len(seen)
+        print(f"  评测隔离：预置 {excluded:,} 行，语料中命中即跳过")
+
     written_bytes = 0
     lines_kept = 0
     lines_junk = 0
+    lines_excluded = 0
     enc_stat: dict[str, int] = {}
     t0 = time.time()
 
@@ -187,13 +219,9 @@ def build_corpus(
                     lines_junk += 1
                     continue
                 for piece in split_long(line):
-                    h = int.from_bytes(
-                        hashlib.blake2b(
-                            piece.encode("utf-8"), digest_size=8
-                        ).digest(),
-                        "big",
-                    )
+                    h = line_hash(piece)
                     if h in seen:
+                        lines_excluded += 1
                         continue
                     seen.add(h)
                     out.write(piece + "\n")
@@ -208,16 +236,21 @@ def build_corpus(
                 el = time.time() - t0
                 print(
                     f"  [{idx}/{len(files)}] 语料 {written_bytes / 1024**2:.1f} MB, "
-                    f"保留 {lines_kept:,} 行, 过滤 {lines_junk:,} 行, 用时 {el:.0f}s"
+                    f"保留 {lines_kept:,} 行, 过滤 {lines_junk:,} 行, "
+                    f"隔离命中 {lines_excluded:,} 行, 用时 {el:.0f}s",
+                    flush=True,
                 )
 
     return {
         "files": len(files),
         "lines_kept": lines_kept,
         "lines_filtered": lines_junk,
+        "lines_excluded": lines_excluded,
+        "excluded_seed_lines": excluded,
         "corpus_mb": written_bytes / 1024**2,
         "encodings": enc_stat,
         "seconds": time.time() - t0,
+        "sample_all": sample_all,
     }
 
 
@@ -226,6 +259,10 @@ def main():
     ap.add_argument("--novel-dir", default="/run/media/kkch/JN/小说合集（5.37GB）")
     ap.add_argument("--output-dir", default="data_novel")
     ap.add_argument("--max-mb", type=int, default=400, help="语料上限（MB）")
+    ap.add_argument("--sample-all", action="store_true",
+                     help="读完整本小说而不是随机窗口；全量语料必须开")
+    ap.add_argument("--exclude-lines", type=str, default=None,
+                     help="这些行不写入语料（把中立评测集完全隔离，避免数据泄漏）")
     ap.add_argument("--initial-vocab-size", type=int, default=12000, help="BPE 初始词表")
     ap.add_argument("--target-vocab-size", type=int, default=8000, help="剪枝后词表")
     ap.add_argument("--val-ratio", type=float, default=0.05)
@@ -265,7 +302,9 @@ def main():
 
         print(f"\n从 {novel_dir} 抽取语料 ...")
         stats = build_corpus(
-            novel_dir, corpus_path, args.max_mb * 1024**2, seed=args.seed
+            novel_dir, corpus_path, args.max_mb * 1024**2, seed=args.seed,
+            sample_all=args.sample_all,
+            exclude_lines=Path(args.exclude_lines) if args.exclude_lines else None,
         )
         print("\n抽取完成:")
         for k, v in stats.items():

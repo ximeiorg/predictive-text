@@ -1,3 +1,7 @@
+> **注意**：本文档写于项目早期，部分脚本路径与参数名已随重构调整。
+> 模型档位以 `config.yaml` 为准（只有 `small` / `base` / `large` 三档），
+> 详细说明见 [模型尺寸配置](model_sizes.md)。
+
 # Small 模型优化指南
 
 ## 问题分析
@@ -103,12 +107,12 @@ def small(cls) -> "ModelConfig":
 uv run src/train.py --model-size small --use-prepared-data
 ```
 
-### 方案4: 使用 Medium 模型
+### 方案4: 改用 base 档
 
 如果 small 模型效果不够:
 
 ```bash
-uv run src/train.py --model-size medium --use-prepared-data
+uv run src/train.py --model-size base --use-prepared-data
 ```
 
 预期效果: 困惑度 ~50
@@ -117,14 +121,16 @@ uv run src/train.py --model-size medium --use-prepared-data
 
 ## 各模型尺寸的自动优化参数
 
-| 参数 | Tiny | Small | Medium | Base | Large |
-|-----|------|-------|--------|------|-------|
-| **学习率** | 6e-4 | 5e-4 | 4e-4 | 3e-4 | 2e-4 |
-| **Epochs** | 20 | 25 | 18 | 15 | 15 |
-| **Batch Size** | 512 | 384 | 320 | 256 | 192 |
-| **梯度裁剪** | 0.5 | 0.5 | 0.8 | 1.0 | 1.0 |
-| **标签平滑** | 0.1 | 0.1 | 0.05 | 0.0 | 0.05 |
-| **最小学习率** | 1e-6 | 1e-6 | 1e-6 | 1e-5 | 1e-6 |
+| 参数 | small | base | large |
+|-----|-------|------|-------|
+| **学习率** | 8e-4 | 4.5e-4 | 3.5e-4 |
+| **Batch Size** | 384 | 384 | 256 |
+| **Warmup** | 1200 | 1500 | 1500 |
+| **梯度裁剪** | 1.0 | 1.0 | 1.0 |
+| **Dropout** | 0.05 | 0.05 | 0.05 |
+| **最小学习率** | 1e-6 | 1e-6 | 1e-6 |
+
+（这些值就是 `config.yaml` 里的实际配置，改动请直接改配置文件。）
 
 ---
 
@@ -167,9 +173,9 @@ uv run src/train.py --model-size small --epochs 30 --use-prepared-data
 uv run src/train.py --model-size small --lr 8e-4 --use-prepared-data
 ```
 
-**选项C**: 使用 medium 模型
+**选项C**: 改用 base 档
 ```bash
-uv run src/train.py --model-size medium --use-prepared-data
+uv run src/train.py --model-size base --use-prepared-data
 ```
 
 ---
@@ -242,10 +248,9 @@ uv run src/train.py --model-size small --use-prepared-data
 # 训练后自动评估
 uv run src/train.py --model-size small --use-prepared-data --eval-after-train
 
-# 对比不同模型
-uv run src/train.py --model-size tiny --use-prepared-data
+# 对比不同档位
 uv run src/train.py --model-size small --use-prepared-data
-uv run scripts/compare_models.py
+uv run src/train.py --model-size base --use-prepared-data
 ```
 
 ---
